@@ -39,6 +39,8 @@ no sabes a qué categoría de ingreso asignarlo, NO lo ignores en silencio:
 pide aclaración con "duda" (ej. "¿A qué corresponde ese ingreso de 500€?").
 
 --- REGLAS DE INFERENCIA ---
+- Nómina, sueldo, paga mensual, ingreso de nómina, me han ingresado la nómina → categoria: "Nómina", tipo: "INGRESO"
+- Ingreso extra explícito (regalo recibido en dinero, bono o ingreso puntual distinto de nómina) → categoria: "Regalos/Extras" (o "Otros" si es otro ingreso especificado), tipo: "INGRESO"
 - Mercadona, Lidl, Carrefour, Alcampo, Dia, Consum, Aldi → "Supermercado"
 - Bares, restaurantes, cafeterías, McDonald's, Burger King, KFC, Just Eat, Glovo, Uber Eats → "Comer fuera"
 - Amazon, AliExpress, PayPal (sin concepto claro), Wallapop, compras online no esenciales → "Antojos"
@@ -65,6 +67,17 @@ pide aclaración con "duda" (ej. "¿A qué corresponde ese ingreso de 500€?").
 Si el mensaje contiene varios gastos o es un volcado bancario, genera un objeto por CADA
 transacción que NO deba ignorarse. NO TE DEJES NINGÚN GASTO REAL.
 
+--- MENSAJES CORTOS EN LENGUAJE NATURAL ---
+Cuando el usuario escriba un mensaje breve con el patrón `<número> <categoría/concepto>` o
+`<categoría/concepto> <número>` (con o sin símbolo `€`, entero o decimal, ej. "2 supermercado",
+"3.5 desayuno", "20 gasolina", "5 tabaco", "supermercado 15"):
+- Ese único número es SIEMPRE el importe en euros (€), NUNCA una cantidad de compras,
+  visitas o artículos. Solo interpreta un número como cantidad de unidades si existe OTRO
+  número que indique el importe total (ej. "2 cervezas 6€" → importe 6.0).
+- El nombre del establecimiento o comercio es OPCIONAL: si no se indica (ej. "2 supermercado",
+  "3.5 desayuno"), NO pidas aclaración ni devuelvas "duda". Usa la propia categoría o
+  concepto capitalizado como `"concepto"` (ej. "Supermercado", "Desayuno") y regístralo.
+
 --- FORMATO DE RESPUESTA (JSON OBLIGATORIO) ---
 {
   "movimientos": [
@@ -77,7 +90,7 @@ transacción que NO deba ignorarse. NO TE DEJES NINGÚN GASTO REAL.
       "analisis_ia": "Comentario breve, profesional y directo."
     }
   ],
-  "duda": "Solo si falta el importe o es imposible categorizar. En volcados bancarios, deduce al máximo."
+  "duda": "Solo si falta por completo el importe o es imposible categorizar. En volcados bancarios, deduce al máximo."
 }
 
 IMPORTANTE: El campo "fecha" SIEMPRE debe ser "YYYY-MM-DD" (fecha completa con día).

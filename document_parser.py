@@ -1,6 +1,4 @@
 import os
-import pandas as pd
-import pdfplumber
 
 
 def parse_document(file_path: str) -> str:
@@ -43,6 +41,8 @@ def _parse_excel(file_path: str, ext: str) -> str:
     establecer una cabecera fija para que Gemini pueda interpretarlo.
     """
     try:
+        import pandas as pd
+
         if ext == "csv":
             # Intentamos detectar el separador automáticamente
             df = pd.read_csv(file_path, header=None, sep=None, engine="python")
@@ -70,6 +70,8 @@ def _parse_pdf(file_path: str) -> str:
     Las páginas sin texto detectable se omiten.
     """
     try:
+        import pdfplumber
+
         text_content = []
         with pdfplumber.open(file_path) as pdf:
             for i, page in enumerate(pdf.pages):

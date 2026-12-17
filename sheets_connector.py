@@ -200,11 +200,13 @@ class SheetsConnector:
         # nombre de categoría sin importar si vino de Gemini, de un alias o
         # de un botón manual con una etiqueta distinta.
         self.row_display_name = {}
+        # 'Otros' existe tanto en Ingresos (fila 6) como en Ocio y Extras (fila 32).
+        # Guardamos la fila de Ingresos aparte para enrutar ingresos correctamente.
+        self.income_otros_row = None
 
         try:
             # Leemos las primeras 50 filas de la columna B (Concepto)
             col_b = self.matrix_sheet.col_values(2)
-            col_a = self.matrix_sheet.col_values(1)
 
             for i, val in enumerate(col_b):
                 row_idx = i + 1
@@ -213,6 +215,8 @@ class SheetsConnector:
                     continue
 
                 clean_key = _normalize_text(concept)
+                if clean_key == "otros" and row_idx < self.ROW_TOTAL_INGRESOS:
+                    self.income_otros_row = row_idx
                 self.category_map[clean_key] = row_idx
                 self.category_display_names[clean_key] = concept
                 self.row_display_name[row_idx] = concept
@@ -264,6 +268,9 @@ class SheetsConnector:
                 "btc": "dca btc (tr)",
                 "bitcoin": "dca btc (tr)",
                 "nomina": "nomina",
+                "ingreso nomina": "nomina",
+                "ingreso de nomina": "nomina",
+                "salario": "nomina",
                 "sueldo": "nomina",
                 "paga": "nomina",
             }
@@ -364,9 +371,13 @@ class SheetsConnector:
         """Devuelve la fecha actual en formato YYYY-MM-DD."""
         return datetime.datetime.now().strftime("%Y-%m-%d")
 
-    def _find_row_for_category(self, category: str) -> int:
+    def _find_row_for_category(self, category: str, tipo: str = None) -> int:
         """Busca el número de fila para una categoría con búsqueda difusa."""
         clean = _normalize_text(category)
+        is_income = bool(tipo and str(tipo).strip().upper() == "INGRESO") or clean == "otros ingresos"
+        if is_income and clean in ("otros", "otros ingresos") and getattr(self, "income_otros_row", None):
+            return self.income_otros_row
+
         if clean in self.category_map:
             return self.category_map[clean]
 
@@ -461,7 +472,7 @@ class SheetsConnector:
             month_name = self.MONTH_NAMES[month_idx - 1]
             timestamp = fecha if fecha else self._today()
 
-            target_row = self._find_row_for_category(category)
+            target_row = self._find_row_for_category(category, tipo=tipo)
             # Nombre canónico exacto del Sheet (evita que "Farmacia" y
             # "Farmacia / Salud", o "Suscripción Disney" y "Suscripciones",
             # convivan como etiquetas distintas en el log de auditoría).
@@ -470,9 +481,14 @@ class SheetsConnector:
 
             # Determinar tipo
             if not tipo:
-                tipo = "INGRESO" if clean_cat in ("nomina", "regalos/extras", "otros ingresos") else "GASTO"
-                if "dca" in clean_cat or "inversion" in clean_cat:
+                if clean_cat in ("nomina", "regalos/extras", "otros ingresos") or (
+                    getattr(self, "income_otros_row", None) and target_row == self.income_otros_row
+                ):
+                    tipo = "INGRESO"
+                elif "dca" in clean_cat or "inversion" in clean_cat:
                     tipo = "AHORRO"
+                else:
+                    tipo = "GASTO"
 
             # 1. Leer valor actual de la celda de la matriz y acumular
             current_cell_val = self._clean_value(self.matrix_sheet.cell(target_row, month_col).value)
@@ -533,7 +549,7 @@ class SheetsConnector:
                 amt = abs(self._clean_value(item.get("importe", 0)))
                 tipo = item.get("tipo", "GASTO")
 
-                target_row = self._find_row_for_category(cat)
+                target_row = self._find_row_for_category(cat, tipo=tipo)
                 canonical_cat = self.row_display_name.get(target_row, cat)
                 rows_to_append.append([f, c, canonical_cat, amt, tipo])
 
@@ -945,6 +961,63 @@ class SheetsConnector:
             }
         except Exception as e:
             print(f"❌ Error en get_yearly_average: {e}")
+            return {"error": str(e)}
+
+    def get_category_yearly_average(self, category: str, upto_month: int = None) -> dict:
+        """
+        Promedio mensual y total acumulado anual de una categoría concreta
+        desde enero hasta upto_month (por defecto el mes actual), usando los
+        meses que ya tienen actividad (ingresos o gastos > 0) para no diluir
+        la media con meses futuros vacíos.
+        """
+        try:
+            upto_month = upto_month or datetime.datetime.now().month
+            target_row = self._find_row_for_category(category)
+            display_name = self.row_display_name.get(target_row, category)
+
+            row_cat = self.matrix_sheet.row_values(target_row)
+            row_ingresos = self.matrix_sheet.row_values(self.ROW_TOTAL_INGRESOS)
+            row_vitales = self.matrix_sheet.row_values(self.ROW_TOTAL_VITALES)
+            row_ocio = self.matrix_sheet.row_values(self.ROW_TOTAL_OCIO)
+
+            def val_at(row_values, col_idx):
+                return self._clean_value(row_values[col_idx - 1]) if col_idx - 1 < len(row_values) else 0.0
+
+            meses_activos = 0
+            meses_con_movimiento = 0
+            total_anual = 0.0
+
+            for m in range(1, upto_month + 1):
+                col_idx = self.month_columns.get(m, m + 2)
+                val_m = val_at(row_cat, col_idx)
+                is_active = (
+                    val_at(row_ingresos, col_idx) > 0
+                    or val_at(row_vitales, col_idx) > 0
+                    or val_at(row_ocio, col_idx) > 0
+                    or val_m > 0
+                )
+                if not is_active:
+                    continue
+
+                meses_activos += 1
+                total_anual += val_m
+                if val_m > 0:
+                    meses_con_movimiento += 1
+
+            total_anual = round(total_anual, 2)
+            media_mensual = round(total_anual / meses_activos, 2) if meses_activos > 0 else 0.0
+            media_mov = round(total_anual / meses_con_movimiento, 2) if meses_con_movimiento > 0 else 0.0
+
+            return {
+                "category": display_name,
+                "total_anual": total_anual,
+                "media_mensual": media_mensual,
+                "meses_computados": meses_activos,
+                "meses_con_movimiento": meses_con_movimiento,
+                "media_meses_con_movimiento": media_mov,
+            }
+        except Exception as e:
+            print(f"❌ Error en get_category_yearly_average: {e}")
             return {"error": str(e)}
 
     def get_monthly_notes(self, month: int = None) -> dict:

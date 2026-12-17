@@ -1,9 +1,12 @@
 import asyncio
+import hashlib
+import hmac
 import os
 import sys
 import logging
 import datetime
 import re
+import threading
 import uuid
 import tempfile
 
@@ -52,10 +55,29 @@ if not ALLOWED_CHAT_ID:
         "(privacidad/zero-trust: el bot es personal, no debe responder a nadie más)."
     )
 
+class _LazySheets:
+    """Inicializa SheetsConnector bajo demanda para no bloquear el arranque HTTP."""
+
+    def __init__(self, factory):
+        self._factory = factory
+        self._instance = None
+        self._lock = threading.Lock()
+
+    def _get(self):
+        if self._instance is None:
+            with self._lock:
+                if self._instance is None:
+                    self._instance = self._factory()
+        return self._instance
+
+    def __getattr__(self, name):
+        return getattr(self._get(), name)
+
+
 # Módulos compartidos — instanciados una sola vez al arrancar
 sanitizer = DataSanitizer()
 brain = SentinelBrain()
-sheets = SheetsConnector()
+sheets = _LazySheets(SheetsConnector)
 
 # Lock para serializar escrituras en Google Sheets y evitar condiciones de
 # carrera si llegan dos updates casi simultáneos (ej. webhook con varias
@@ -196,8 +218,11 @@ async def handle_financial_question(
     data = None
     recognized = True
 
-    # Si se especificó una categoría concreta (ej. Nómina, Gasolina), siempre priorizarla
-    if category:
+    # Si se especificó una categoría concreta (ej. Nómina, Gasolina), priorizarla
+    # salvo cuando la consulta pide explícitamente su media anual.
+    if category and query_type == "yearly_average":
+        data = sheets.get_category_yearly_average(category, month)
+    elif category:
         data = sheets.get_category_spending(category, month)
         query_type = "category_total"
     elif query_type == "income_breakdown" or ("desglos" in user_question.lower() and "ingres" in user_question.lower()):
@@ -384,7 +409,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     history_str = "\n".join(context.user_data["history"])
 
     # ── Paso 1: Clasificar intención (usando historial para preguntas de seguimiento) ──
-    intent_data = brain.classify_intent(clean_text, history=history_str)
+    intent_data = await asyncio.to_thread(brain.classify_intent, clean_text, history=history_str)
     intent = intent_data.get("intent", "log")
 
     # ── Paso 2: Enrutar según intención ─────────────────────────────────────
@@ -418,7 +443,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     # ── intent == "log": registrar transacción ───────────────────────────────
     history_str = "\n".join(context.user_data["history"])
-    resultado, status = brain.process_transaction(clean_text, history=history_str)
+    resultado, status = await asyncio.to_thread(brain.process_transaction, clean_text, history=history_str)
 
     if status == "DOUBT":
         context.user_data["history"].append(f"Usuario: {clean_text}")
@@ -468,10 +493,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 registrados += 1
                 new_tot = res.get("new_total", 0.0)
                 m_name = res.get("month_name", "")
+                item_tipo = (item.get("tipo") or "GASTO").upper()
+                amount_icon = "💵" if item_tipo == "INGRESO" else ("📈" if item_tipo == "AHORRO" else "📉")
                 final_response += (
                     f"💰 <b>{item['concepto']}</b>\n"
                     f"🏷️ {item['categoria']} ({m_name})\n"
-                    f"📉 {item['importe']}€ (acumulado mes: {new_tot:.2f}€)\n\n"
+                    f"{amount_icon} {item['importe']}€ (acumulado mes: {new_tot:.2f}€)\n\n"
                 )
                 if res.get("budget_alert"):
                     budget_alerts.append(res["budget_alert"])
@@ -560,7 +587,7 @@ async def handle_document(
             raw_text = raw_text[:15000] + "\n[... documento truncado ...]"
 
         await msg.edit_text("🧠 Analizando transacciones con IA...")
-        resultado, status = brain.process_raw_document(raw_text)
+        resultado, status = await asyncio.to_thread(brain.process_raw_document, raw_text)
 
         # Borramos el archivo temporal inmediatamente (Zero-Trust)
         if os.path.exists(local_path):
@@ -653,60 +680,113 @@ def register_handlers(app) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 6. ARRANQUE — Webhook personalizado con Health Check en /
+# 6. ARRANQUE — Webhook personalizado con Health Check en /health y /
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _derive_webhook_secret(token: str | None) -> str | None:
+    """Devuelve el secret_token para X-Telegram-Bot-Api-Secret-Token."""
+    explicit = os.getenv("TELEGRAM_WEBHOOK_SECRET")
+    if explicit:
+        return explicit.strip()
+    if not token:
+        return None
+    return hashlib.sha256(f"sentinel-webhook:{token}".encode()).hexdigest()
+
+
+def build_web_app(
+    ptb_app,
+    ptb_ready_event: asyncio.Event | None = None,
+    webhook_secret: str | None = None,
+) -> web.Application:
+    """
+    Construye el servidor aiohttp con rutas ligeras de salud y webhook de Telegram.
+
+    - GET /health y GET / → 200 OK inmediato (sin tocar Sheets, Gemini ni Telegram)
+    - POST /webhook       → valida secret_token (si configurado), encola el update y responde 200 OK
+    """
+
+    async def health_check(request: web.Request) -> web.Response:
+        """Responde 200 OK ultraligero para Render y cron-job.org."""
+        return web.Response(text="OK")
+
+    async def telegram_webhook(request: web.Request) -> web.Response:
+        """Recibe el update de Telegram y lo encola en PTB."""
+        if webhook_secret:
+            provided = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            if not hmac.compare_digest(provided, webhook_secret):
+                logger.warning("🚫 Petición a /webhook rechazada: secret_token inválido o ausente.")
+                return web.Response(status=403, text="Forbidden")
+
+        if ptb_ready_event is not None and not ptb_ready_event.is_set():
+            try:
+                await asyncio.wait_for(ptb_ready_event.wait(), timeout=20.0)
+            except asyncio.TimeoutError:
+                return web.Response(status=503, text="Starting up")
+
+        data = await request.json()
+        update = Update.de_json(data, ptb_app.bot)
+        await ptb_app.update_queue.put(update)
+        return web.Response(text="OK")
+
+    aio_app = web.Application()
+    aio_app.router.add_get("/health", health_check)
+    aio_app.router.add_get("/", health_check)
+    aio_app.router.add_post("/webhook", telegram_webhook)
+    return aio_app
+
 
 async def run_webhook_server(ptb_app, port: int, webhook_url: str) -> None:
     """
-    Servidor de producción: aiohttp como servidor HTTP principal.
-
-    En lugar de usar run_webhook() de PTB (que no permite añadir rutas
-    personalizadas en v22), gestionamos nuestro propio servidor aiohttp:
-    - POST /webhook → recibe updates de Telegram y los pasa a PTB
-    - GET  /        → responde 200 OK para UptimeRobot y cron-job.org
-
-    Esto nos da control total del servidor sin depender de parámetros
-    privados o no documentados de la librería.
+    Servidor de producción: abre el puerto HTTP primero para que Render y
+    cron-job.org reciban 200 OK inmediato en /health, e inicializa PTB,
+    el webhook y Google Sheets en segundo plano sin bloquear el arranque.
     """
+    ptb_ready_event = asyncio.Event()
+    webhook_secret = _derive_webhook_secret(TOKEN)
+    aio_app = build_web_app(ptb_app, ptb_ready_event, webhook_secret=webhook_secret)
 
-    async def telegram_webhook(request: web.Request) -> web.Response:
-        """Recibe el update de Telegram y lo inyecta en la cola de PTB."""
-        data = await request.json()
-        update = Update.de_json(data, ptb_app.bot)
-        await ptb_app.process_update(update)
-        return web.Response(text="OK")
-
-    async def health_check(request: web.Request) -> web.Response:
-        """Responde 200 OK para mantener el servicio activo en Render."""
-        return web.Response(text="Sentinel está activo ✅")
-
-    # Construir servidor aiohttp
-    aio_app = web.Application()
-    aio_app.router.add_post("/webhook", telegram_webhook)
-    aio_app.router.add_get("/", health_check)
-
-    # Inicializar PTB y registrar el webhook en la API de Telegram
-    await ptb_app.initialize()
-    await ptb_app.start()
-    await ptb_app.bot.set_webhook(
-        url=webhook_url,
-        drop_pending_updates=True,
-    )
-    logger.info(f"🔗 Webhook registrado en Telegram: {webhook_url}")
-
-    # Arrancar servidor HTTP
+    # Abrir puerto HTTP inmediatamente (evita 503 ~26s en cold start de Render)
     runner = web.AppRunner(aio_app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    logger.info(f"🌐 Servidor HTTP escuchando en puerto {port}")
+    logger.info(f"🌐 Servidor HTTP escuchando en puerto {port} (/health y / activos)")
+
+    async def _startup_warmup() -> None:
+        await ptb_app.initialize()
+        await ptb_app.start()
+        ptb_ready_event.set()
+        logger.info("🤖 PTB inicializado y listo para recibir updates.")
+
+        try:
+            await ptb_app.bot.set_webhook(
+                url=webhook_url,
+                drop_pending_updates=False,
+                secret_token=webhook_secret,
+            )
+            logger.info(f"🔗 Webhook registrado en Telegram: {webhook_url}")
+        except Exception as e:
+            logger.warning(f"⚠️ No se pudo registrar el webhook al arrancar: {e}")
+
+        try:
+            await asyncio.to_thread(sheets._get)
+            logger.info("📊 SheetsConnector precalentado en segundo plano.")
+        except Exception as e:
+            logger.warning(
+                f"⚠️ Fallo al precalentar Google Sheets (se reintentará bajo demanda): {e}"
+            )
+
+    startup_task = asyncio.create_task(_startup_warmup())
 
     try:
         # Mantener el proceso vivo indefinidamente
         await asyncio.Event().wait()
     finally:
         logger.info("🛑 Apagando Sentinel...")
-        await ptb_app.stop()
+        if not startup_task.done():
+            startup_task.cancel()
+        if getattr(ptb_app, "running", False):
+            await ptb_app.stop()
         await ptb_app.shutdown()
         await runner.cleanup()
 

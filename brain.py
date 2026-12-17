@@ -83,13 +83,20 @@ class SentinelBrain:
         """
         t = text.lower().strip().lstrip("¿¡")
 
+        # Consultas o acciones explícitas de notas siempre van al flujo de query
+        if any(w in t for w in ("nota", "notas", "comentario", "comentarios")) and any(
+            t.startswith(v)
+            for v in ("apunta", "añade", "agrega", "pon", "guarda", "anota", "borra", "elimina", "quita", "ver", "qué", "que", "dime", "muestra")
+        ):
+            return "query"
+
         # Patrones que indican CONSULTA financiera
         QUERY_STARTERS = (
             "cuánto", "cuanto", "qué", "que", "cuál", "cual",
             "cuáles", "cuales", "cómo", "como", "dónde", "cuándo", "cuando",
             "muestra", "dame", "dime", "enseñame", "lista", "busca",
             "resumen", "presupuesto", "balance", "informe", "desglose", "desglosa",
-            "patrimonio", "ahorro", "nota", "notas", "apunta", "borra", "elimina",
+            "patrimonio", "ahorro", "nota", "notas", "borra", "elimina",
         )
         if any(t.startswith(w) for w in QUERY_STARTERS):
             return "query"
@@ -99,11 +106,14 @@ class SentinelBrain:
             "gasté", "gaste", "pagué", "pague", "compré", "compre",
             "he gastado", "he pagado", "he comprado", "costó", "costo",
             "me ha costado", "cobré", "cobre", "me han pagado", "recibi",
-            "recibí", "nómina", "nomina",
+            "recibí", "ingreso", "ingresé", "ingrese", "ingresaron",
+            "nómina", "nomina", "sueldo", "paga", "añade", "registra", "apunta", "mete",
         )
-        has_amount = any(c.isdigit() for c in t) and ("€" in t or "euro" in t or "eur" in t)
+        raw_stripped = text.strip()
+        is_question = raw_stripped.startswith("¿") or raw_stripped.endswith("?")
+        has_number = bool(re.search(r"\d+(?:[.,]\d+)?", t))
 
-        if has_amount and any(v in t for v in LOG_VERBS):
+        if not is_question and has_number and any(v in t for v in LOG_VERBS):
             return "log"
 
         # Si no tiene patrón evidente, delegar en Gemini
@@ -153,6 +163,8 @@ class SentinelBrain:
                     return {"intent": "query", "query_type": "expenses_breakdown"}
                 if "ahorro" in msg_lower:
                     return {"intent": "query", "query_type": "monthly_savings"}
+                if "media" in msg_lower or "promedio" in msg_lower:
+                    return {"intent": "query", "query_type": "yearly_average"}
                 if "nomina" in msg_lower or "nómina" in msg_lower:
                     return {"intent": "query", "query_type": "category_total", "category": "Nómina"}
                 if "top" in msg_lower or "mas" in msg_lower or "más" in msg_lower:
@@ -491,6 +503,27 @@ class SentinelBrain:
 
         # ── 11. Promedio de ingresos/gastos en lo que va de año ───────────
         elif query_type == "yearly_average":
+            if "category" in data:
+                cat = data.get("category", "Categoría")
+                n = data.get("meses_computados", 0)
+                total_anual = data.get("total_anual", 0.0)
+                media_mensual = data.get("media_mensual", 0.0)
+                n_mov = data.get("meses_con_movimiento", 0)
+                media_mov = data.get("media_meses_con_movimiento", 0.0)
+                if n == 0 or total_anual == 0.0:
+                    return f"ℹ️ No hay registros anuales para <b>{cat}</b> todavía."
+                lines = [
+                    f"📊 <b>Media anual — {cat}</b> <i>(sobre {n} mes{'es' if n != 1 else ''} con actividad)</i>\n",
+                    f"• 📅 <b>Media mensual:</b> <code>{self._format_euro(media_mensual)}/mes</code>",
+                    f"• 💰 <b>Total acumulado anual:</b> {self._format_euro(total_anual)}",
+                ]
+                if 0 < n_mov < n:
+                    lines.append(
+                        f"• 🔁 <i>Media en los {n_mov} mes{'es' if n_mov != 1 else ''} con movimiento: "
+                        f"{self._format_euro(media_mov)}/mes</i>"
+                    )
+                return "\n".join(lines)
+
             n = data.get("meses_computados", 0)
             if n == 0:
                 return "ℹ️ Todavía no hay suficientes meses con datos para calcular una media."

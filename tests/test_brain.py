@@ -398,4 +398,95 @@ def test_format_expenses_breakdown(mock_client_cls):
     assert "704,91€" in formatted
 
 
+@patch("google.genai.Client")
+def test_keyword_classify_intent_payroll_income_variants(mock_client_cls):
+    mock_instance = MagicMock()
+    mock_client_cls.return_value = mock_instance
+    brain = SentinelBrain()
+
+    for msg in (
+        "Ingreso de nomina de 2000",
+        "Ingreso nómina 2369,49€",
+        "Apunta nómina de 1800€",
+        "Nómina 2100",
+        "Me han ingresado 1950€ de sueldo",
+    ):
+        res = brain.classify_intent(msg)
+        assert res == {"intent": "log"}, f"Falló con: {msg} -> {res}"
+
+    # Ninguno debe haber llamado a Gemini porque el fast-path los captura como log
+    mock_instance.models.generate_content.assert_not_called()
+
+    # Preguntas y notas deben seguir yendo al flujo de query
+    assert brain._keyword_classify_intent("¿Cuánto cobré de nómina?") == "query"
+    assert brain._keyword_classify_intent("Apunta nota: revisar nómina") == "query"
+
+
+@patch("google.genai.Client")
+def test_format_yearly_average_category_with_data(mock_client_cls):
+    mock_client_cls.return_value = MagicMock()
+    brain = SentinelBrain()
+
+    data = {
+        "category": "Supermercado",
+        "total_anual": 2400.0,
+        "media_mensual": 200.0,
+        "meses_computados": 12,
+        "meses_con_movimiento": 10,
+        "media_meses_con_movimiento": 240.0,
+    }
+    formatted = brain.format_query_response("yearly_average", data)
+
+    assert "Media anual — Supermercado" in formatted
+    assert "200,00€/mes" in formatted
+    assert "2.400,00€" in formatted
+    assert "12 meses con actividad" in formatted
+    assert "10 meses con movimiento: 240,00€/mes" in formatted
+
+
+@patch("google.genai.Client")
+def test_format_yearly_average_category_empty(mock_client_cls):
+    mock_client_cls.return_value = MagicMock()
+    brain = SentinelBrain()
+
+    data = {
+        "category": "Supermercado",
+        "total_anual": 0.0,
+        "media_mensual": 0.0,
+        "meses_computados": 0,
+        "meses_con_movimiento": 0,
+        "media_meses_con_movimiento": 0.0,
+    }
+    formatted = brain.format_query_response("yearly_average", data)
+    assert "No hay registros anuales para" in formatted
+    assert "Supermercado" in formatted
+
+
+@patch("google.genai.Client")
+def test_process_transaction_short_amount_category_rules_in_prompt(mock_client_cls):
+    mock_instance = MagicMock()
+    mock_client_cls.return_value = mock_instance
+    mock_instance.models.generate_content.return_value = MockResponse(
+        '{"movimientos": [{"concepto": "Supermercado", "categoria": "Supermercado", "importe": 2.0, "tipo": "GASTO"}]}'
+    )
+
+    brain = SentinelBrain()
+    res, status = brain.process_transaction("2 supermercado")
+
+    assert status == "SUCCESS"
+    assert len(res) == 1
+    assert res[0]["categoria"] == "Supermercado"
+    assert res[0]["importe"] == 2.0
+
+    sent_prompt = mock_instance.models.generate_content.call_args.kwargs["contents"]
+    assert "2 supermercado" in sent_prompt
+    assert "establecimiento o comercio es OPCIONAL" in sent_prompt
+
+    query_prompt = brain._load_prompt("query_prompt.txt")
+    assert '"2 supermercado"' in query_prompt
+    assert '"3.5 desayuno"' in query_prompt
+
+
+
+
 

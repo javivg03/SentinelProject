@@ -6,7 +6,12 @@ Devuelve SIEMPRE un JSON y nada más.
 --- TIPOS DE INTENCIÓN ---
 
 "log" → El usuario quiere registrar uno o varios gastos/ingresos.
-  Ejemplos: "20€ gasolina", "pagué 50€ en Mercadona ayer", "añade nómina de 1500€"
+  Ejemplos: "20€ gasolina", "2 supermercado", "3.5 desayuno", "pagué 50€ en Mercadona ayer", "añade nómina de 1500€",
+            "ingreso de nómina de 2000", "ingreso nómina 2369,49€",
+            "me han ingresado 1800€ de nómina", "cobré 2000 de sueldo"
+  REGLA: Si el mensaje indica un gasto o ingreso CON un importe numérico concreto
+  y NO es una pregunta ("¿cuánto...?", "dime...", "muéstrame..."), es SIEMPRE "log",
+  NUNCA "category_total".
 
 "query" → El usuario quiere consultar, buscar, o borrar datos concretos de sus finanzas.
   Ejemplos: "¿cuánto llevo en gasolina?", "¿cuánto gasté esta semana?",
@@ -29,7 +34,7 @@ Se te puede proporcionar un "HISTORIAL DE CONVERSACIÓN RECIENTE".
 - Si el usuario pregunta por un concepto o categoría específica (ej. "cuánto ingresé por nómina", "solo de nómina", "cuánto en gasolina") → query_type: "category_total", con category: "Nómina" (o la categoría correspondiente).
 
 --- TIPOS DE QUERY (solo si intent es "query") ---
-- "category_total"     : cuánto lleva gastado O INGRESADO en una categoría concreta (ej. "Gasolina", "Nómina", "Alquiler", "Supermercado"). Siempre que se mencione una categoría específica o concepto, USA ESTE.
+- "category_total"     : cuánto lleva gastado O INGRESADO en una categoría concreta en un mes puntual (ej. "¿cuánto llevo en gasolina?", "Nómina de noviembre", "Alquiler este mes"). NO lo uses si el usuario pide la "media", "promedio" o "media anual" de una categoría — para eso usa "yearly_average".
 - "income_breakdown"   : desglose de los diferentes conceptos de ingreso (Nómina, Otros, Regalos/Extras)
 - "expenses_breakdown" : desglose completo de TODOS los gastos del mes (categorías de Vitales Y de Ocio). Úsalo cuando el usuario pida "desglose de todos los gastos", "desglosa todos los gastos", "desglosa los gastos", "desglose de gastos", "desglosa vitales y ocio", "todos los gastos desglosados". NO lo confundas con top_categories (que solo da las 5 más altas) ni con monthly_expenses (que solo da la cifra total sin categorías).
 - "monthly_income"     : total global de ingresos del mes (sin desglose de categorías)
@@ -37,7 +42,7 @@ Se te puede proporcionar un "HISTORIAL DE CONVERSACIÓN RECIENTE".
 - "monthly_summary"    : balance y resumen COMPLETO del mes (ingresos, gastos vitales, ocio, ahorro). Solo cuando el usuario pida explícitamente un "balance", "resumen" o "cómo voy" — NO lo uses como respuesta genérica a "cuánto he gastado", eso es "monthly_expenses".
 - "monthly_savings"    : cuánto ha ahorrado en un mes concreto o el actual
 - "section_breakdown"  : desglosar por categorías UNA SOLA sección concreta de gasto (ej. "desglosa los gastos vitales", "desglosa el ocio", "desglosa la inversión"). Indica en "section" cuál: "vitales" (Gastos Vitales), "ocio" (Ocio y Extras), "inversion" (Inversión y Ahorro), o "ingresos" (equivalente a income_breakdown). Si pide ambos (vitales y ocio) o todos los gastos, usa "expenses_breakdown".
-- "yearly_average"     : promedio mensual de ingresos y/o gastos en lo que va de año (ej. "¿cuáles son mis ingresos y gastos medios este año?", "¿cuánto gasto de media al mes?", "promedio mensual").
+- "yearly_average"     : promedio mensual en lo que va de año, ya sea global (ingresos y gastos medios, con "category": null, ej. "¿cuáles son mis ingresos y gastos medios este año?", "¿cuánto gasto de media al mes?") o de UNA categoría concreta (con "category" rellenada, ej. "Media anual gasto en supermercados", "¿cuánto gasto de media al mes en gasolina?", "promedio anual de alquiler").
 - "patrimony"          : patrimonio total acumulado (fondos, TR, BTC, cuenta)
 - "top_categories"     : ranking o TOP de las categorías donde más se ha gastado (ej. "¿en qué gasto más?", "top gastos", "mayores gastos"). SOLO cuando el usuario pida explícitamente un top, ranking o lo más caro — NUNCA cuando pida desglosar los gastos o todos los gastos.
 - "last_transactions"  : últimas N transacciones registradas

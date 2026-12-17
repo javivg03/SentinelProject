@@ -472,3 +472,67 @@ def test_get_monthly_summary_tasa_ahorro_not_double_scaled():
     result = sc.get_monthly_summary(month=9)
 
     assert result["tasa_ahorro"] == 29.3
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 'Otros' en Ingresos vs Ocio y media anual por categoría
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_income_otros_routes_to_income_row_instead_of_expense_row():
+    sc = _make_connector()
+    col_b = _build_col({5: "Nómina", 6: "Otros", 8: "TOTAL INGRESOS", 32: "Otros"}, length=40)
+    sc.matrix_sheet.col_values.side_effect = lambda col: col_b if col == 2 else []
+    sc._load_category_mappings()
+
+    sc.matrix_sheet.cell.return_value.value = "0"
+    res_inc = sc.log_expense("Reembolso", "Otros", "100", tipo="INGRESO")
+    assert res_inc["success"] is True
+    assert sc.matrix_sheet.update_cell.call_args[0][0] == 6
+    assert sc.transactions_sheet.append_row.call_args[0][0][4] == "INGRESO"
+
+    res_exp = sc.log_expense("Varios", "Otros", "15")
+    assert res_exp["success"] is True
+    assert sc.matrix_sheet.update_cell.call_args[0][0] == 32
+    assert sc.transactions_sheet.append_row.call_args[0][0][4] == "GASTO"
+
+
+def test_get_category_yearly_average_uses_active_months():
+    sc = _make_connector(
+        category_map={"supermercado": 15},
+        row_display={15: "Supermercado"},
+    )
+    # Enero, Febrero y Marzo activos (Marzo solo tiene gasto vital > 0, sin ingreso aún)
+    row_cat = _build_row({3: "200", 4: "100", 5: "300"})
+    row_ing = _build_row({3: "2000", 4: "2000"})
+    row_vit = _build_row({3: "500", 4: "500", 5: "300"})
+    row_ocio = _build_row({3: "100", 4: "100"})
+
+    def row_values_side_effect(row_idx):
+        if row_idx == 15:
+            return row_cat
+        if row_idx == sc.ROW_TOTAL_INGRESOS:
+            return row_ing
+        if row_idx == sc.ROW_TOTAL_VITALES:
+            return row_vit
+        if row_idx == sc.ROW_TOTAL_OCIO:
+            return row_ocio
+        return []
+
+    sc.matrix_sheet.row_values.side_effect = row_values_side_effect
+
+    result = sc.get_category_yearly_average("Supermercado", upto_month=12)
+
+    assert result["category"] == "Supermercado"
+    assert result["total_anual"] == 600.0
+    assert result["meses_computados"] == 3
+    assert result["media_mensual"] == 200.0
+    assert result["meses_con_movimiento"] == 3
+
+
+def test_get_category_yearly_average_handles_exception_gracefully():
+    sc = _make_connector(category_map={"supermercado": 15}, row_display={15: "Supermercado"})
+    sc.matrix_sheet.row_values.side_effect = RuntimeError("fallo de red")
+
+    result = sc.get_category_yearly_average("Supermercado", upto_month=12)
+    assert "error" in result
+
